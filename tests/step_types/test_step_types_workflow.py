@@ -53,7 +53,6 @@ def test_new_pr_events_cancel_the_entire_older_run() -> None:
     concurrency = ci["concurrency"]
     assert "github.event.pull_request.number" in concurrency["group"]
     assert concurrency["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
-    assert "needs" not in ci["jobs"]["required-checks"]
 
 
 def test_candidate_runs_despite_baseline_or_tooling_failure() -> None:
@@ -150,24 +149,215 @@ def test_grouped_tooling_sync_never_builds_dependencies() -> None:
     assert "uv pip install --no-deps --no-build" in tooling["run"]
 
 
-def test_required_checks_gate_starts_immediately_and_covers_every_job() -> None:
+def test_required_checks_gate_covers_every_job_with_native_dependencies() -> None:
     workflow = yaml.safe_load(CI.read_text(encoding="utf-8"))
     jobs = workflow["jobs"]
     gate = jobs["required-checks"]
-    assert "needs" not in gate
-    assert gate["permissions"]["actions"] == "read"
-    required = set(json.loads(gate["env"]["REQUIRED_JOBS"]))
-    expected = {
-        jobs[name]["name"]
-        for name in jobs
-        if name not in {"test", "step-types-compat", "required-checks"}
+    expected = set(jobs) - {"required-checks"}
+    assert set(gate["needs"]) == expected
+    assert gate["if"] == "always()"
+    command = gate["steps"][-1]["run"]
+    assert command.startswith("python3 tools/ci/check_required_jobs.py")
+    assert "--allow-skipped shared-checks-gate" in command
+    for job in expected:
+        assert f'"{job}:${{{{ needs.{job}.result }}}}"' in command
+
+    shared_gate = jobs["shared-checks-gate"]["steps"][0]["with"]["script"]
+    assert "check.conclusion === 'success'" in shared_gate
+    assert "neutral" not in shared_gate
+    assert "skipped" not in shared_gate
+
+
+def test_snyk_checks_run_as_reusable_ci_jobs_only() -> None:
+    workflow = yaml.safe_load(CI.read_text(encoding="utf-8"))
+    for job, filename in (("snyk-sast", "sast-snyk.yml"), ("snyk-sca", "sca-snyk.yml")):
+        assert workflow["jobs"][job]["uses"] == f"$/.github/workflows/{filename}"
+        called = yaml.safe_load((WORKFLOWS / filename).read_text(encoding="utf-8"))
+        triggers = called[True]
+        assert "workflow_call" in triggers
+        assert "pull_request" not in triggers
+
+
+def _run_snyk_comparison(
+    tmp_path: Path,
+    *,
+    workflow_name: str,
+    job_name: str,
+    base_name: str,
+    scan_name: str,
+    base: dict[str, object] | None,
+    scan: dict[str, object] | None,
+) -> subprocess.CompletedProcess[str]:
+    workflow = yaml.safe_load((WORKFLOWS / workflow_name).read_text(encoding="utf-8"))
+    script = next(
+        step["run"]
+        for step in workflow["jobs"][job_name]["steps"]
+        if step.get("name") == "Compare and filter vulnerabilities"
+    )
+    if base is not None:
+        (tmp_path / base_name).write_text(json.dumps(base), encoding="utf-8")
+    if scan is not None:
+        (tmp_path / scan_name).write_text(json.dumps(scan), encoding="utf-8")
+    return subprocess.run(
+        ["bash", "-c", script],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _sast_finding(
+    *,
+    rule_id: str = "python/sql-injection",
+    uri: str = "src/example.py",
+    start_line: int = 10,
+    start_column: int = 2,
+    end_line: int = 10,
+    end_column: int = 12,
+    fingerprint: str = "stable-fingerprint",
+) -> dict[str, object]:
+    return {
+        "ruleId": rule_id,
+        "level": "error",
+        "message": {"text": "unsafe query"},
+        "partialFingerprints": {"primaryLocationLineHash": fingerprint},
+        "locations": [
+            {
+                "physicalLocation": {
+                    "artifactLocation": {"uri": uri},
+                    "region": {
+                        "startLine": start_line,
+                        "startColumn": start_column,
+                        "endLine": end_line,
+                        "endColumn": end_column,
+                    },
+                }
+            }
+        ],
     }
-    expected.update(
-        f"Test (Python {version})"
-        for version in jobs["test"]["strategy"]["matrix"]["python-version"]
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {},
+        {"rule_id": "python/command-injection"},
+        {"uri": "src/other.py"},
+        {"start_line": 11},
+        {"start_column": 3},
+        {"end_line": 11},
+        {"end_column": 13},
+        {"fingerprint": "different-fingerprint"},
+    ],
+)
+def test_sast_comparison_uses_each_identity_field(
+    tmp_path: Path, overrides: dict[str, object]
+) -> None:
+    process = _run_snyk_comparison(
+        tmp_path,
+        workflow_name="sast-snyk.yml",
+        job_name="snyk-sast",
+        base_name="snyk-base-code.json",
+        scan_name="snyk-scan-code.json",
+        base={"runs": [{"results": [_sast_finding()]}]},
+        scan={"runs": [{"results": [_sast_finding(**overrides)]}]},
     )
-    called = yaml.safe_load(COMPAT.read_text(encoding="utf-8"))
-    expected.add(
-        f"{jobs['step-types-compat']['name']} / {called['jobs']['step-types-compat']['name']}"
+    expected = 1 if overrides else 0
+    assert process.returncode == expected, process.stdout + process.stderr
+    assert ("NEW HIGH/CRITICAL" in process.stdout) is bool(overrides)
+
+
+def _sca_finding(
+    *,
+    vulnerability_id: str = "SNYK-PYTHON-EXAMPLE-1",
+    package: str = "example",
+    version: str = "1.0.0",
+    dependency_path: list[str] | None = None,
+) -> dict[str, object]:
+    return {
+        "id": vulnerability_id,
+        "packageName": package,
+        "version": version,
+        "from": dependency_path or ["root", "example@1.0.0"],
+        "severity": "high",
+        "title": "example vulnerability",
+        "upgradePath": [],
+    }
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {},
+        {"vulnerability_id": "SNYK-PYTHON-EXAMPLE-2"},
+        {"package": "other-package"},
+        {"version": "2.0.0"},
+        {"dependency_path": ["root", "transitive", "example@1.0.0"]},
+    ],
+)
+def test_sca_comparison_uses_each_identity_field(
+    tmp_path: Path, overrides: dict[str, object]
+) -> None:
+    process = _run_snyk_comparison(
+        tmp_path,
+        workflow_name="sca-snyk.yml",
+        job_name="snyk-sca-python",
+        base_name="snyk-base-python.json",
+        scan_name="snyk-scan-python.json",
+        base={"vulnerabilities": [_sca_finding()]},
+        scan={"vulnerabilities": [_sca_finding(**overrides)]},
     )
-    assert required == expected
+    expected = 1 if overrides else 0
+    assert process.returncode == expected, process.stdout + process.stderr
+    assert ("NEW HIGH/CRITICAL" in process.stdout) is bool(overrides)
+
+
+@pytest.mark.parametrize(
+    ("workflow_name", "job_name", "base_name", "scan_name", "valid_base"),
+    [
+        (
+            "sast-snyk.yml",
+            "snyk-sast",
+            "snyk-base-code.json",
+            "snyk-scan-code.json",
+            {"runs": [{"results": []}]},
+        ),
+        (
+            "sca-snyk.yml",
+            "snyk-sca-python",
+            "snyk-base-python.json",
+            "snyk-scan-python.json",
+            {"vulnerabilities": []},
+        ),
+    ],
+)
+def test_snyk_comparison_fails_closed_for_missing_or_invalid_scan(
+    tmp_path: Path,
+    workflow_name: str,
+    job_name: str,
+    base_name: str,
+    scan_name: str,
+    valid_base: dict[str, object],
+) -> None:
+    missing = _run_snyk_comparison(
+        tmp_path,
+        workflow_name=workflow_name,
+        job_name=job_name,
+        base_name=base_name,
+        scan_name=scan_name,
+        base=valid_base,
+        scan=None,
+    )
+    assert missing.returncode != 0
+
+    invalid = _run_snyk_comparison(
+        tmp_path,
+        workflow_name=workflow_name,
+        job_name=job_name,
+        base_name=base_name,
+        scan_name=scan_name,
+        base=valid_base,
+        scan={"unexpected": []},
+    )
+    assert invalid.returncode != 0

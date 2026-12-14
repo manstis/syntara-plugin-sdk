@@ -1,0 +1,178 @@
+---
+name: SAST Snyk Code
+on:
+  schedule:
+    - cron: '23 14 * * *'
+  push:
+    branches:
+      - 'devel'
+      - 'early-access'
+    paths:
+      - '.github/workflows/sast-snyk.yml'
+  workflow_dispatch:
+  workflow_call:
+    secrets:
+      SNYK_TOKEN:
+        # Not `required: true`: a caller running for a fork PR has no token to
+        # pass, and a required-but-empty secret fails the job before any step
+        # runs. The `preflight` job detects the missing token and skips the scan.
+        required: false
+permissions:
+  contents: read
+jobs:
+  preflight:
+    name: Snyk SAST (Preflight)
+    runs-on: ubuntu-24.04
+    outputs:
+      has_snyk_token: ${{ steps.token.outputs.has_snyk_token }}
+    steps:
+      - name: Check for Snyk token
+        id: token
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        run: |
+          if [[ -n "$SNYK_TOKEN" ]]; then
+            echo "has_snyk_token=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::SNYK_TOKEN not available - skipping Snyk SAST scan."
+            echo "has_snyk_token=false" >> "$GITHUB_OUTPUT"
+          fi
+  snyk-sast:
+    name: Snyk SAST (Code Analysis)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      security-events: write
+    needs: preflight
+    if: needs.preflight.outputs.has_snyk_token == 'true'
+    steps:
+      # Checkout code to scan
+      # For PRs: checks out PR HEAD
+      # For push/schedule/manual: checks out the triggered/default branch
+      - name: Checkout code to scan
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          path: scan
+          persist-credentials: false
+      - uses: snyk/actions/setup@9adf32b1121593767fc3c057af55b55db032dc04 # v1
+      - name: Scan code
+        working-directory: scan
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        run: |
+          rc=0
+          snyk code test \
+            --json-file-output=../snyk-scan-code.json \
+            --project-name="${{ github.repository }}/code" \
+            . || rc=$?
+          # Exit 0=clean, 1=vulnerabilities found (both valid). Exit 2+=scan failure — abort.
+          if [[ $rc -gt 1 ]]; then echo "Snyk scan failed (exit $rc)"; exit 1; fi
+      - name: Checkout base branch
+        # ==========================================
+        # ==========================================
+        # Differential scanning (PR and merge queue)
+        if: github.event.pull_request != null || github.event.merge_group != null
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ github.event.pull_request.base.ref || github.event.merge_group.base_ref }}
+          path: base
+          persist-credentials: false
+      - name: Scan base branch code
+        if: github.event.pull_request != null || github.event.merge_group != null
+        working-directory: base
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        run: |
+          rc=0
+          snyk code test \
+            --json-file-output=../snyk-base-code.json \
+            --project-name="${{ github.repository }}/code" \
+            . || rc=$?
+          if [[ $rc -gt 1 ]]; then echo "Snyk scan failed (exit $rc)"; exit 1; fi
+      - name: Compare and filter vulnerabilities
+        # Compare results and fail only on NEW HIGH/CRITICAL vulnerabilities
+        if: github.event.pull_request != null || github.event.merge_group != null
+        run: |
+          # Compare Snyk Code (SAST) results between base and PR branches
+          # Fail only on NEW HIGH/CRITICAL vulnerabilities introduced by the PR
+          # NOTE: Inlined to prevent malicious PRs from modifying comparison logic
+          set -euo pipefail
+          base_json="snyk-base-code.json"
+          scan_json="snyk-scan-code.json"
+          new_findings="$(jq -c -n \
+            --slurpfile base "$base_json" \
+            --slurpfile scan "$scan_json" '
+            def results($documents):
+              if ($documents | length) != 1
+                or ($documents[0].runs | type) != "array"
+                or ($documents[0].runs | length) == 0
+                or ($documents[0].runs[0].results | type) != "array"
+              then error("invalid Snyk SARIF report")
+              else $documents[0].runs[0].results
+              end;
+            def identity:
+              {
+                ruleId,
+                uri: (.locations[0].physicalLocation.artifactLocation.uri // ""),
+                region: {
+                  startLine: (.locations[0].physicalLocation.region.startLine // 0),
+                  startColumn: (.locations[0].physicalLocation.region.startColumn // 0),
+                  endLine: (.locations[0].physicalLocation.region.endLine // 0),
+                  endColumn: (.locations[0].physicalLocation.region.endColumn // 0)
+                },
+                fingerprints: (.partialFingerprints // {})
+              };
+            [results($base)[] | select(.ruleId != null) | identity] as $base_identities
+            | [
+                results($scan)[]
+                | select(.level == "error" and .ruleId != null)
+                | . as $finding
+                | identity as $identity
+                | select(($base_identities | index($identity)) == null)
+                | {identity: $identity, message: ($finding.message.text // "")}
+              ]
+          ')"
+          if [[ "$new_findings" != "[]" ]]; then
+            echo "❌ NEW HIGH/CRITICAL code vulnerabilities introduced by this PR:"
+            printf '%s\n' "$new_findings"
+            echo "These code vulnerabilities were introduced by changes in this PR."
+            exit 1
+          fi
+          echo "✅ No new HIGH/CRITICAL code vulnerabilities introduced by this PR"
+      - name: Block on any HIGH/CRITICAL (non-PR events)
+        # ========================================
+        # ========================================
+        # Traditional blocking (push/schedule)
+        if: github.event.pull_request == null && github.event.merge_group == null
+        working-directory: scan
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        run: |
+          snyk code test \
+            --severity-threshold=high \
+            --project-name="${{ github.repository }}/code" \
+            --sarif-file-output=snyk-code.sarif \
+            --json-file-output=snyk-code.json \
+            --report \
+            .
+      - name: Upload SAST results to GitHub Security
+        uses: github/codeql-action/upload-sarif@54f647b7e1bb85c95cddabcd46b0c578ec92bc1a # v4.36.3
+        if: always() && hashFiles('scan/snyk-code.sarif') != ''
+        # continue-on-error: GitHub Advanced Security (required for SARIF upload)
+        # is only available for public repos or paid Enterprise plan.
+        # This allows the workflow to succeed even when Advanced Security is unavailable,
+        # while still uploading SARIF if the feature becomes available later.
+        continue-on-error: true
+        with:
+          sarif_file: scan/snyk-code.sarif
+          category: snyk-sast-code
+      - name: Upload Snyk Code JSON report as artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always() && (hashFiles('snyk-scan-code.json') != '' || hashFiles('snyk-base-code.json') != '' || hashFiles('scan/snyk-code.json') != '')
+        with:
+          name: snyk-code-report
+          path: |
+            snyk-scan-code.json
+            snyk-base-code.json
+            scan/snyk-code.json
+          retention-days: 90

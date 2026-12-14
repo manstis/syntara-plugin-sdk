@@ -3,6 +3,8 @@ name: CI
 on:
   pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled]
+  merge_group:
+    branches: [devel]
   push:
     branches: [devel]
   workflow_dispatch:
@@ -40,7 +42,7 @@ jobs:
       matrix:
         python-version: ["3.12", "3.13", "3.14"]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
@@ -49,24 +51,11 @@ jobs:
       - run: uv sync --locked --all-groups # NOSONAR: installs local editable workspace packages.
       - run: make test
 
-  pre-commit:
-    name: Pre-commit
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
-        with:
-          python-version: "3.12"
-      - run: uv sync --locked --all-groups # NOSONAR: installs local editable workspace packages.
-      - run: uv run --no-sync --no-build pre-commit run --all-files
-
   package:
     name: Build and install distributions
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
@@ -102,7 +91,7 @@ jobs:
     name: Runtime image integration
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
@@ -137,11 +126,11 @@ jobs:
       PGUSER: postgres
       PGPASSWORD: postgres
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Check out Execution Plane
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: syntara-orchestration/syntara-execution-plane
           ref: ${{ env.EP_REF }}
@@ -180,23 +169,114 @@ jobs:
       step_types_ref: ${{ inputs.step_types_ref || '' }}
       report_only: ${{ inputs.report_only || false }}
 
-  required-checks:
-    name: CI Required Checks
-    runs-on: ubuntu-latest
-    timeout-minutes: 360
+  snyk-sast:
     permissions:
       contents: read
-      actions: read
-    env:
-      REQUIRED_JOBS: >-
-        ["Test (Python 3.12)", "Test (Python 3.13)", "Test (Python 3.14)",
-         "Pre-commit", "Build and install distributions", "Runtime image integration",
-         "Execution Plane Integration", "Step type compatibility / Step type compatibility"]
+      security-events: write
+    uses: $/.github/workflows/sast-snyk.yml
+    secrets:
+      SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+
+  snyk-sca:
+    permissions:
+      contents: read
+      pull-requests: read
+      security-events: write
+    uses: $/.github/workflows/sca-snyk.yml
+    secrets:
+      SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+
+  shared-checks-gate:
+    name: Shared checks gate
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      checks: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Wait for repository checks
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const sha = context.payload.pull_request?.head?.sha ?? context.sha;
+            const required = context.eventName === 'pull_request'
+              ? [
+                  'Pre-commit',
+                  'No Jira references',
+                  'PR title',
+                  'PR description',
+                  'Audit GitHub Actions workflows',
+                ]
+              : [
+                  'Pre-commit',
+                  'Audit GitHub Actions workflows',
+                ];
+            const timeout = 15 * 60 * 1000;
+            const interval = 30 * 1000;
+            const start = Date.now();
+
+            while (Date.now() - start < timeout) {
+              const { data } = await github.rest.checks.listForRef({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                ref: sha,
+                per_page: 100,
+                filter: 'latest',
+              });
+              const latest = new Map();
+              for (const check of data.check_runs) {
+                if (!latest.has(check.name)) latest.set(check.name, check);
+              }
+              const waiting = [];
+              const failures = [];
+              for (const name of required) {
+                const check = latest.get(name);
+                if (!check || check.status !== 'completed') {
+                  waiting.push(name);
+                  continue;
+                }
+                const accepted = check.conclusion === 'success';
+                if (!accepted) failures.push(`${name}: ${check.conclusion}`);
+              }
+              if (failures.length > 0) {
+                core.setFailed(`Repository checks failed: ${failures.join(', ')}`);
+                return;
+              }
+              if (waiting.length === 0) {
+                core.info(`Repository checks passed for ${sha}`);
+                return;
+              }
+              core.info(`Waiting for repository checks: ${waiting.join(', ')}`);
+              await new Promise(resolve => setTimeout(resolve, interval));
+            }
+            core.setFailed(`Timed out waiting for repository checks: ${required.join(', ')}`);
+
+  required-checks:
+    name: CI Required Checks
+    if: always()
+    runs-on: ubuntu-24.04
+    needs:
+      - test
+      - package
+      - runtime-integration
+      - execution-plane-integration
+      - step-types-compat
+      - snyk-sast
+      - snyk-sca
+      - shared-checks-gate
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Wait for required jobs
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 .github/scripts/required_checks.py
+      - name: Check required jobs
+        run: |
+          python3 tools/ci/check_required_jobs.py \
+            --allow-skipped shared-checks-gate \
+            "test:${{ needs.test.result }}" \
+            "package:${{ needs.package.result }}" \
+            "runtime-integration:${{ needs.runtime-integration.result }}" \
+            "execution-plane-integration:${{ needs.execution-plane-integration.result }}" \
+            "step-types-compat:${{ needs.step-types-compat.result }}" \
+            "snyk-sast:${{ needs.snyk-sast.result }}" \
+            "snyk-sca:${{ needs.snyk-sca.result }}" \
+            "shared-checks-gate:${{ needs.shared-checks-gate.result }}"
